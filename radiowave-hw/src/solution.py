@@ -58,6 +58,16 @@ def get_variant(dz, n):
             "beta": 15 + 5 * (n % 10),
             "K": 0.05 + 0.05 * (n % 4),
         }
+    if dz == "dz4":
+        return {
+            "hsat": [550.0, 20200.0, 35786.0][n % 3],
+            "betas": [5, 30, 90],
+            "H": 1 + 0.5 * (n % 4),
+            "T0": -10 + 2 * (n % 16),
+            "p0": 1000 + 5 * (n % 7),
+            "W": 0.5 + 0.05 * (n % 9),
+            "ha_km": 10 * (1 + n % 10) / 1000,
+        }
     raise NotImplementedError(f"Формулы вариантов для {dz} ещё не добавлены")
 
 
@@ -312,9 +322,81 @@ def solve_dz3(v):
     return r
 
 
+R_EARTH = 6371.0                 # средний радиус Земли, км (P.676-13, с. 11) [S19]
+LAPSE = 6.5                      # градиент температуры в тропосфере, К/км (P.835-7, ф. (2a)) [S18]
+P_EXP = 34.1632 / 6.5            # показатель степени в p(h) (P.835-7, ф. (3a)) [S18]
+H_VAP = 2.0                      # масштаб водяного пара, км (P.835-7, ф. (6)) [S18]
+H_TROP = 11.0                    # высота тропопаузы, км [S18]
+
+
+def slant_range(h_km, beta_deg, R=R_EARTH):
+    """Наклонная дальность до высоты h над сферической Землёй, ф. (4.12), км."""
+    b = np.radians(beta_deg)
+    return np.sqrt((R + h_km) ** 2 - (R * np.cos(b)) ** 2) - R * np.sin(b)
+
+
+def flat_path(h_km, beta_deg):
+    """Путь в слое толщиной h для плоской Земли, ф. (4.11), км."""
+    return h_km / np.sin(np.radians(beta_deg))
+
+
+def e_sat(t_c, p_hpa):
+    """Давление насыщенного пара над водой с поправкой EF, P.453-14, ф. (9), гПа [S17]."""
+    ef = 1 + 1e-4 * (7.2 + p_hpa * (0.0320 + 5.9e-6 * t_c**2))
+    return ef * 6.1121 * np.exp((18.678 - t_c / 234.5) * t_c / (t_c + 257.14))
+
+
+def profile(h_km, T0_c, p0, W):
+    """T (К), p (гПа), e (гПа) на высоте h по структуре P.835-7 со своими T0, p0, e0."""
+    T0 = T0_c + 273.15
+    T = T0 - LAPSE * np.minimum(h_km, H_TROP)
+    p = p0 * (T0 / (T0 - LAPSE * np.minimum(h_km, H_TROP))) ** (-P_EXP)
+    if np.any(np.asarray(h_km) > H_TROP):
+        Tt = T0 - LAPSE * H_TROP
+        p = np.where(h_km > H_TROP, p * np.exp(-34.1632 * (h_km - H_TROP) / Tt), p)
+    e0 = W * e_sat(T0_c, p0)                      # P.453-14, ф. (8): e = H e_s / 100, W = H/100
+    e = e0 * np.exp(-h_km / H_VAP)
+    return T, p, e
+
+
+def refractivity(T, p, e):
+    """N = 77,6 Pd/T + 72 e/T + 3,75e5 e/T^2, P.453-14, ф. (2); Pd = P - e. Возвращает (N, N_dry, N_wet)."""
+    nd = 77.6 * (p - e) / T
+    nw = 72 * e / T + 3.75e5 * e / T**2
+    return nd + nw, nd, nw
+
+
 def solve_dz4(v):
-    # TODO: геометрия трассы и рефракция
-    raise NotImplementedError
+    from scipy.optimize import brentq
+    r = {}
+    # 1. Наклонная дальность до спутника
+    for b in v["betas"]:
+        r[f"d_{b}"] = slant_range(v["hsat"], b)
+    # 2. Путь в слое: сфера и плоскость, угол 10 % ошибки
+    H = v["H"]
+    for b in (1, 5, 10):
+        r[f"lsph_{b}"] = slant_range(H, b)
+        r[f"lflat_{b}"] = flat_path(H, b)
+    err = lambda b: flat_path(H, b) / slant_range(H, b) - 1 - 0.10
+    r["beta10"] = brentq(err, 0.5, 90)
+    # 3. Рефрактивность у земли и на 1 км
+    N = {}
+    for h in (0.0, 1.0):
+        T, p, e = profile(h, v["T0"], v["p0"], v["W"])
+        N[h] = refractivity(T, p, e)
+        r[f"T_{h:g}"], r[f"p_{h:g}"], r[f"e_{h:g}"] = T, p, e
+    r["N0"], r["N0_dry"], r["N0_wet"] = N[0.0]
+    r["N1"], r["N1_dry"], r["N1_wet"] = N[1.0]
+    r["dNdh"] = r["N1"] - r["N0"]
+    r["dNdh_dry"] = r["N1_dry"] - r["N0_dry"]
+    r["dNdh_wet"] = r["N1_wet"] - r["N0_wet"]
+    # 4. Коэффициент k
+    r["k"] = 1 / (1 + R_EARTH * r["dNdh"] * 1e-6)
+    r["dNdh_k_inf"] = -1e6 / R_EARTH
+    # 5. Радиогоризонт
+    r["horizon_km"] = np.sqrt(2 * r["k"] * R_EARTH * v["ha_km"])
+    r["horizon_geo_km"] = np.sqrt(2 * R_EARTH * v["ha_km"])
+    return r
 
 
 def solve_dz5(v):
