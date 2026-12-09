@@ -49,6 +49,15 @@ def get_variant(dz, n):
             "f_cloud": 20 + 5 * (n % 5),
             "M": 0.1 * (1 + n % 10),
         }
+    if dz == "dz3":
+        return {
+            "f": 10 * (1 + n % 4),
+            "D_hail": 5 + 5 * (n % 8),
+            "S": 0.5 * (1 + n % 6),
+            "h": 1 + 0.25 * (n % 5),
+            "beta": 15 + 5 * (n % 10),
+            "K": 0.05 + 0.05 * (n % 4),
+        }
     raise NotImplementedError(f"Формулы вариантов для {dz} ещё не добавлены")
 
 
@@ -247,9 +256,60 @@ def solve_dz2(v):
     return r
 
 
+T_ICE = 268.15                   # лёд при -5 °C, как в контрольных ответах
+RHO_ICE = 917.0                  # плотность льда, кг/м^3 (IAPWS R10-06: 916,72 при 0 °C) [S16]
+F_SNOW = 30.0                    # п. 5 считается на 30 ГГц при любом варианте
+
+
+def ice_eps(f_ghz, T=T_ICE):
+    """Проницаемость чистого льда по Мэтцлеру (2006), ф. (5.Q.1)-(5.Q.6) [S15]. Возвращает (eps', eps'')."""
+    eps1 = 3.1884 + 9.1e-4 * (T - 273.0)
+    th = 300.0 / T - 1.0
+    alpha = (0.00504 + 0.0062 * th) * np.exp(-22.1 * th)
+    B1, b, B2 = 0.0207, 335.0, 1.16e-11
+    beta_m = B1 / T * np.exp(b / T) / (np.exp(b / T) - 1) ** 2 + B2 * f_ghz**2
+    dbeta = np.exp(-9.963 + 0.0372 * (T - 273.16))
+    eps2 = alpha / f_ghz + (beta_m + dbeta) * f_ghz
+    return eps1, eps2
+
+
+def cm_factor(eps1, eps2):
+    """K = (eps - 1) / (eps + 2) для eps = eps' - j eps''."""
+    eps = complex(eps1, -eps2)
+    return (eps - 1) / (eps + 2)
+
+
 def solve_dz3(v):
-    # TODO: лёд, снег, град
-    raise NotImplementedError
+    r = {}
+    f = v["f"]
+    lam_mm = C_LIGHT / (f * 1e9) * 1e3
+    # 1. Множитель K для воды (20 °C) и льда (-5 °C) на частоте f
+    ew, ei = water_eps(f), ice_eps(f)
+    Kw, Ki = cm_factor(*ew), cm_factor(*ei)
+    r["eps_w1"], r["eps_w2"] = ew
+    r["eps_i1"], r["eps_i2"] = ei
+    r["K2_w"], r["K2_i"] = abs(Kw) ** 2, abs(Ki) ** 2
+    r["ImK_w"], r["ImK_i"] = -Kw.imag, -Ki.imag
+    # 2. Поглощение на единицу массы: лёд / вода
+    r["abs_ratio"] = (r["ImK_i"] / RHO_ICE) / (r["ImK_w"] / RHO_W)
+    # 3. Отражаемость снега относительно дождя с тем же водным эквивалентом
+    r["Z_ratio"] = r["K2_i"] / r["K2_w"] * (RHO_W / RHO_ICE) ** 2
+    r["Z_ratio_dB"] = 10 * np.log10(r["Z_ratio"])
+    # 4. Граница Рэлея для льда |m| x = 0,5 и параметр размера градины
+    r["m_abs_i"] = abs(np.sqrt(complex(ei[0], -ei[1])))
+    r["Dcrit_mm"] = 0.5 * lam_mm / (np.pi * r["m_abs_i"])
+    r["x_hail"] = np.pi * v["D_hail"] / lam_mm
+    r["mx_hail"] = r["m_abs_i"] * r["x_hail"]
+    # 5. Снегопад по методике примера 3.1, P.838-3 на 30 ГГц, вертикальная поляризация
+    _, _, kV, aV = p838_coef(F_SNOW)
+    r["a"], r["b"] = kV, aV
+    r["gR"] = kV * v["S"] ** aV
+    r["gs"] = v["K"] * r["gR"]
+    path = v["h"] / np.sin(np.radians(v["beta"]))
+    r["path_km"] = path
+    r["L_snow"] = r["gs"] * path
+    r["L_rain_same"] = r["gR"] * path
+    return r
 
 
 def solve_dz4(v):
