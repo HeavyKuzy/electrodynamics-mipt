@@ -42,6 +42,13 @@ def get_variant(dz, n):
             "nu_D": 1e7,
             "f_test_MHz": [1, 3, 5, 10, 30],
         }
+    if dz == "dz2":
+        return {
+            "f": 4 + n % 9,
+            "R": 5 * (1 + n % 8),
+            "f_cloud": 20 + 5 * (n % 5),
+            "M": 0.1 * (1 + n % 10),
+        }
     raise NotImplementedError(f"Формулы вариантов для {dz} ещё не добавлены")
 
 
@@ -122,9 +129,122 @@ def solve_dz1(v):
     return r
 
 
+T_WATER = 293.15                 # вода при 20 °C
+RHO_W = 1000.0                   # плотность воды, кг/м^3
+MP_N0 = 8000.0                   # Маршалл-Палмер: N0 = 0,08 см^-4 = 8000 м^-3 мм^-1 [S12]
+R_LIST = [1, 2, 5, 10, 20, 50, 100]
+
+
+def water_eps(f_ghz, T=T_WATER):
+    """Двойная модель Дебая для воды, Rec. ITU-R P.840-9, ф. (4)-(10) [S10]. Возвращает (eps', eps'')."""
+    th = 300.0 / T
+    e0 = 77.66 + 103.3 * (th - 1)
+    e1 = 0.0671 * e0
+    e2 = 3.52
+    fp = 20.20 - 146 * (th - 1) + 316 * (th - 1) ** 2
+    fs = 39.8 * fp
+    eps2 = f_ghz * (e0 - e1) / (fp * (1 + (f_ghz / fp) ** 2)) + f_ghz * (e1 - e2) / (fs * (1 + (f_ghz / fs) ** 2))
+    eps1 = (e0 - e1) / (1 + (f_ghz / fp) ** 2) + (e1 - e2) / (1 + (f_ghz / fs) ** 2) + e2
+    return eps1, eps2
+
+
+def minus_im_K(eps1, eps2):
+    """-Im K, K = (eps - 1) / (eps + 2), eps = eps' - j eps''."""
+    eps = complex(eps1, -eps2)
+    return -((eps - 1) / (eps + 2)).imag
+
+
+def mp_lambda(R):
+    """Маршалл-Палмер: Lambda = 4,1 R^-0,21 мм^-1 (в оригинале 41 R^-0,21 см^-1)."""
+    return 4.1 * R ** -0.21
+
+
+def gamma_rain_num(f_ghz, R):
+    """Удельное затухание в дожде, рэлеевское поглощение, численный интеграл по D, дБ/км [S14]."""
+    lam = C_LIGHT / (f_ghz * 1e9)
+    imk = minus_im_K(*water_eps(f_ghz))
+    D = np.arange(1, 701) * 0.01                       # мм, 0,01...7 мм
+    sigma = np.pi**2 * (D * 1e-3) ** 3 / lam * imk     # м^2
+    N = MP_N0 * np.exp(-mp_lambda(R) * D)              # м^-3 мм^-1
+    return 4.343e3 * np.trapezoid(sigma * N, D)
+
+
+def gamma_rain_an(f_ghz, R):
+    """То же аналитически: int D^3 exp(-Lambda D) dD = 6 / Lambda^4."""
+    lam = C_LIGHT / (f_ghz * 1e9)
+    imk = minus_im_K(*water_eps(f_ghz))
+    return 4.343e3 * np.pi**2 * 1e-9 / lam * imk * MP_N0 * 6 / mp_lambda(R) ** 4
+
+
+def gamma_cloud(f_ghz, M_gm3):
+    """Затухание в облаке, Рэлей: 4,343e3 * 6 pi M (-Im K) / (lambda rho_w), M в г/м^3 -> дБ/км."""
+    lam = C_LIGHT / (f_ghz * 1e9)
+    imk = minus_im_K(*water_eps(f_ghz))
+    return 4.343e3 * 6 * np.pi * (M_gm3 * 1e-3) * imk / (lam * RHO_W)
+
+
+def kl_p840(f_ghz):
+    """K_l по Rec. ITU-R P.840-9, ф. (2)-(3), (дБ/км)/(г/м^3) [S10]."""
+    e1, e2 = water_eps(f_ghz)
+    eta = (2 + e1) / e2
+    return 0.819 * f_ghz / (e2 * (1 + eta**2))
+
+
+# Rec. ITU-R P.838-3, табл. 1-4: коэффициенты для k_H, k_V, alpha_H, alpha_V [S11]
+P838 = {
+    "kH": dict(a=[-5.33980, -0.35351, -0.23789, -0.94158], b=[-0.10008, 1.26970, 0.86036, 0.64552],
+               c=[1.13098, 0.45400, 0.15354, 0.16817], m=-0.18961, cc=0.71147),
+    "kV": dict(a=[-3.80595, -3.44965, -0.39902, 0.50167], b=[0.56934, -0.22911, 0.73042, 1.07319],
+               c=[0.81061, 0.51059, 0.11899, 0.27195], m=-0.16398, cc=0.63297),
+    "aH": dict(a=[-0.14318, 0.29591, 0.32177, -5.37610, 16.1721], b=[1.82442, 0.77564, 0.63773, -0.96230, -3.29980],
+               c=[-0.55187, 0.19822, 0.13164, 1.47828, 3.43990], m=0.67849, cc=-1.95537),
+    "aV": dict(a=[-0.07771, 0.56727, -0.20238, -48.2991, 48.5833], b=[2.33840, 0.95545, 1.14520, 0.791669, 0.791459],
+               c=[-0.76284, 0.54039, 0.26809, 0.116226, 0.116479], m=-0.053739, cc=0.83433),
+}
+
+
+def p838_coef(f_ghz):
+    """k_H, alpha_H, k_V, alpha_V по P.838-3, ф. (2)-(3)."""
+    x = np.log10(f_ghz)
+    out = {}
+    for key, t in P838.items():
+        s = sum(a * np.exp(-(((x - b) / c) ** 2)) for a, b, c in zip(t["a"], t["b"], t["c"]))
+        val = s + t["m"] * x + t["cc"]
+        out[key] = 10**val if key.startswith("k") else val
+    return out["kH"], out["aH"], out["kV"], out["aV"]
+
+
 def solve_dz2(v):
-    # TODO: проницаемость воды, спектр капель, удельное затухание
-    raise NotImplementedError
+    r = {}
+    f, R = v["f"], v["R"]
+    lam = C_LIGHT / (f * 1e9)
+    # 1. Проницаемость воды и множитель Клаузиуса-Моссотти
+    e1, e2 = water_eps(f)
+    r["eps1"], r["eps2"] = e1, e2
+    r["ImK"] = minus_im_K(e1, e2)
+    # 3. Удельное затухание для набора R и подгонка gamma = a R^b в логарифмах
+    g = np.array([gamma_rain_num(f, x) for x in R_LIST])
+    for x, gx in zip(R_LIST, g):
+        r[f"gamma_R_{x}"] = gx
+    b, lna = np.polyfit(np.log(R_LIST), np.log(g), 1)
+    r["a"], r["b"] = np.exp(lna), b
+    r["gamma_Rvar_num"] = gamma_rain_num(f, R)
+    r["gamma_Rvar_an"] = gamma_rain_an(f, R)
+    # 4. Сравнение с P.838-3 и граница приближения Рэлея
+    kH, aH, kV, aV = p838_coef(f)
+    r["p838_kH"], r["p838_aH"], r["p838_kV"], r["p838_aV"] = kH, aH, kV, aV
+    r["gamma_p838_H"] = kH * R**aH
+    r["gamma_p838_V"] = kV * R**aV
+    r["ratio_p838H_to_rayleigh"] = r["gamma_p838_H"] / r["gamma_Rvar_num"]
+    r["m_abs"] = abs(np.sqrt(complex(e1, -e2)))
+    r["D_valid_mm"] = 0.5 * lam / (np.pi * r["m_abs"]) * 1e3
+    # 5. Облако: K_l = gamma / M
+    r["Kl_10"] = gamma_cloud(10, 1.0)
+    r["Kl_30"] = gamma_cloud(30, 1.0)
+    r["Kl_10_p840"] = kl_p840(10)
+    r["Kl_30_p840"] = kl_p840(30)
+    r["gamma_cloud"] = gamma_cloud(v["f_cloud"], v["M"])
+    return r
 
 
 def solve_dz3(v):
